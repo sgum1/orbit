@@ -167,6 +167,8 @@ select.inline{width:auto}
 .check{display:flex;gap:10px;align-items:flex-start;font-size:14px;cursor:pointer;margin-top:18px}
 .check input{width:16px;height:16px;margin:2px 0 0;accent-color:var(--ink)}
 .check small{display:block;color:var(--muted);font-size:12.5px}
+.who-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:0 14px;margin-top:4px}
+.who-list .check{margin-top:12px}
 
 /* progress */
 .bar{height:3px;background:var(--line);border-radius:3px;overflow:hidden}
@@ -538,23 +540,25 @@ body:not([data-view=week]):not([data-view=calendar]):not([data-view=people]) .fa
    Internally, in-person interactions use the type key 'hangout'. */
 
 const KEY = 'orbit.v1';
-const APP_VERSION = '22';   // keep in step with VERSION in sw.js
+const APP_VERSION = '23';   // keep in step with VERSION in sw.js
 
 // Default cadences in days. Based on Dunbar's layers and friendship decay research,
 // tuned for early/mid-20s. Editable in Settings and per person.
 const LEVELS = {
   friend: {
-    1: { label: 'Inner circle',  hint: `Your ~5 people. Who you'd call in a crisis.`, cap: 5,   text: 3,  hang: 10 },
-    2: { label: 'Close friend',  hint: 'The next ~10 (about 15 total).',                cap: 10,  text: 7,  hang: 21 },
-    3: { label: 'Good friend',   hint: 'The next ~35 (about 50 total).',                cap: 35,  text: 14, hang: 45 },
-    4: { label: 'Casual friend', hint: 'The rest of your ~150.',                        cap: 100, text: 30, hang: 90 },
+    1: { label: 'Inner circle',  hint: `Your ~5 people. Who you'd call in a crisis.`, cap: 5,   text: 7,  hang: 14 },
+    2: { label: 'Close friend',  hint: 'The next ~10 (about 15 total).',                cap: 10,  text: 14, hang: 30 },
+    3: { label: 'Good friend',   hint: 'The next ~35 (about 50 total).',                cap: 35,  text: 30, hang: 60 },
+    4: { label: 'Casual friend', hint: 'The rest of your ~150.',                        cap: 100, text: 60, hang: 120 },
   },
   acq: {
-    1: { label: 'High interest',   hint: 'I really want this to become a friendship.', text: 5,  hang: 10 },
-    2: { label: 'Medium interest', hint: `I'd like to get to know them more.`,         text: 10, hang: 21 },
-    3: { label: 'Low interest',    hint: 'Keep the door open, no pressure.',           text: 21, hang: 45 },
+    1: { label: 'High interest',   hint: 'I really want this to become a friendship.', text: 7,  hang: 14 },
+    2: { label: 'Medium interest', hint: `I'd like to get to know them more.`,         text: 14, hang: 30 },
+    3: { label: 'Low interest',    hint: 'Keep the door open, no pressure.',           text: 30, hang: 60 },
   }
 };
+// defaults before version 23, so settings nobody changed can move to the new ones
+const OLD_IV = { friend: { 1: [3, 10], 2: [7, 21], 3: [14, 45], 4: [30, 90] }, acq: { 1: [5, 10], 2: [10, 21], 3: [21, 45] } };
 const WEIGHT = { friend: {1:1.45, 2:1.3, 3:1.12, 4:1}, acq: {1:1.38, 2:1.15, 3:1} };
 const MAX_RATIO = 3;   // stops one long-neglected person from outranking everyone closer
 // Hall (2019): about 50 hours together turns an acquaintance into a casual friend.
@@ -656,16 +660,30 @@ function defaultIntervals() {
   return o;
 }
 function freshSettings() {
-  return { weekCaps: { hang: 5, text: 10 }, intervals: defaultIntervals(), lastBackup: null, backupSnooze: null, tierDismiss: {} };
+  return { weekCaps: { hang: 3, text: 5 }, intervals: defaultIntervals(), lastBackup: null, backupSnooze: null, tierDismiss: {}, planV: 2 };
+}
+/* One-time move to the lighter weekly plan (version 23): untouched caps and cadences get the new defaults.
+   Anything you changed yourself is kept. Runs on load and on settings synced from an older copy. */
+function migrateSettings(st) {
+  if (!st || st.planV >= 2) return false;
+  const c = st.weekCaps;
+  if (!c || (c.hang === 5 && c.text === 10)) st.weekCaps = { hang: 3, text: 5 };
+  const iv = st.intervals, same = iv && ['friend', 'acq'].every(k => Object.entries(OLD_IV[k]).every(([l, [t, h]]) => iv[k]?.[l]?.text === t && iv[k]?.[l]?.hang === h));
+  if (!iv || same) st.intervals = defaultIntervals();
+  st.planV = 2;
+  return true;
 }
 function freshState() { return { version: 3, people: [], logs: [], events: [], series: {}, weekPicks: {}, settings: freshSettings() }; }
 function load() {
   try {
     const raw = JSON.parse(localStorage.getItem(KEY));
     if (!raw || !Array.isArray(raw.people)) return freshState();
+    const hadPlanV = raw.settings && raw.settings.planV;
     raw.settings = Object.assign(freshSettings(), raw.settings || {});
+    if (!hadPlanV) delete raw.settings.planV;
     raw.settings.intervals = Object.assign(defaultIntervals(), raw.settings.intervals || {});
     delete raw.settings.caps;
+    migrateSettings(raw.settings);
     raw.logs = raw.logs || [];
     raw.events = raw.events || [];
     raw.series = raw.series || {};
@@ -741,7 +759,7 @@ const Sync = {
     if (coll === 'meta') {
       if (!json) return;
       const v = JSON.parse(json);
-      if (id === 'settings') Object.assign(state.settings, v);
+      if (id === 'settings') { migrateSettings(v); Object.assign(state.settings, v); }   // an older copy's settings move to the new defaults too
       else if (id === 'weekPicks') state.weekPicks = v;
       return;
     }
@@ -818,7 +836,7 @@ const Sync = {
       }
     }
     this.saveShadow();
-    if (changed) { this.persist(); this.refresh(); }
+    if (changed) { this.persist(); this.refresh(); this.schedulePush(); }   // pushes nothing unless applying it changed something here
   },
   // send local edits: anything that differs from what was last synced
   push() {
@@ -931,7 +949,6 @@ let pf = { q: '', kind: 'all', sort: 'urgency', group: '' };
 let showAll = false;
 let calWeek = weekStart(today());
 let histAll = false;
-let groupSugs = [];
 let groupEditing = '';
 let pickEditing = null;
 
@@ -997,46 +1014,120 @@ function balance(p, days = 180) {
   return { n: ls.length, me, them: ls.length - me };
 }
 
-/* Weekly plan: who to see and who to check in with in the week starting ws.
-   Built from history before the week began, so the list stays stable as you check people off. */
+/* Weekly plan for the week starting ws: a few in-person plans and a handful of check-ins.
+   Built from history before the week began, so the list stays stable as you check people off.
+   - People who share a group and are due to be seen become one group plan, which uses one slot.
+   - Plans are chosen greedily, most value per slot first; people you picked always get one.
+   - Anyone due to be seen who doesn't fit this week gets a check-in instead (a message slows the fade).
+   - Each person appears once: nobody you'll see this week is also on the check-in list. */
 function weekPlan(ws, all) {
-  const we = addDays(ws, 6), horizon = addDays(we, 7);
+  const we = addDays(ws, 6), horizon = addDays(we, 7), soon = addDays(we, 14);
   const caps = state.settings.weekCaps;
   const picks = (state.weekPicks || {})[ws] || {};
   const pinSee = new Set(picks.see?.ids || []), pinText = new Set(picks.text?.ids || []);
-  const see = [], text = [];
+  const seeOnly = !!picks.see?.only, textOnly = !!picks.text?.only;
+  const weekLogs = state.logs.filter(l => l.date >= ws && l.date <= we);
+  const upcoming = state.events.filter(e => !e.done && e.date >= ws && e.date <= horizon).sort(byDate);   // a plan this week or next counts as handled
+  const seeC = new Map(), textC = new Map(), near = new Map(), contact = new Map();
   for (const p of activePeople()) {
     if (p.created > we && !pinSee.has(p.id) && !pinText.has(p.id)) continue;
     const iv = intervals(p), w = WEIGHT[p.kind][lvl(p)] || 1;
-    const inWeek = state.logs.filter(l => l.personId === p.id && l.date >= ws && l.date <= we);
+    const inWeek = weekLogs.filter(l => l.personId === p.id);
+    contact.set(p.id, inWeek.length > 0);
     const r = refs(p, ws);
     const hangDue = addDays(r.refHang, iv.hang), textDue = addDays(r.refText, iv.text);
-    if (pinSee.has(p.id) || (!p.remote && hangDue <= we && p.skip?.hang !== ws)) {
-      see.push({
-        p, due: hangDue, pinned: pinSee.has(p.id), score: Math.min(diffDays(r.refHang, we) / iv.hang, MAX_RATIO) * w,
-        done: inWeek.filter(l => l.type === 'hangout').sort((a, b) => a.date.localeCompare(b.date))[0] || null,
-        // a plan this week or next counts as handled
-        planned: state.events.filter(e => !e.done && e.personIds.includes(p.id) && e.date >= ws && e.date <= horizon).sort(byDate)[0] || null,
-      });
-    }
-    if ((textDue <= we && p.skip?.text !== ws) || pinText.has(p.id)) {
-      const times = iv.text < 7 ? Math.floor(7 / iv.text) : 1;
-      const count = new Set(inWeek.map(l => l.date)).size;   // distinct days, not messages
-      text.push({ p, due: textDue, pinned: pinText.has(p.id), score: Math.min(diffDays(r.refText, we) / iv.text, MAX_RATIO) * w, times, count, done: count >= times });
+    const hScore = Math.min(diffDays(r.refHang, we) / iv.hang, MAX_RATIO) * w;
+    // picking someone to check in with keeps them off the automatic see list
+    const autoSee = !p.remote && hangDue <= we && p.skip?.hang !== ws && !seeOnly && !pinText.has(p.id);
+    if (pinSee.has(p.id) || autoSee) {
+      const seen = inWeek.filter(l => l.type === 'hangout').sort((a, b) => a.date.localeCompare(b.date))[0] || null;
+      seeC.set(p.id, { p, due: hangDue, pinned: pinSee.has(p.id), score: hScore, done: seen });
+    } else if (!p.remote && hangDue <= soon && p.skip?.hang !== ws) near.set(p.id, hScore);
+    if (pinText.has(p.id) || (!textOnly && textDue <= we && p.skip?.text !== ws)) {
+      textC.set(p.id, { p, due: textDue, pinned: pinText.has(p.id), score: Math.min(diffDays(r.refText, we) / iv.text, MAX_RATIO) * w, done: inWeek.length > 0 });
     }
   }
-  // people you picked for the week come first; "only these" drops everyone else
+
+  // candidates: a group plan for any group with 2+ people due, and each due person on their own
+  const members = new Map();
+  for (const p of activePeople()) if (!p.remote && p.created <= we) for (const g of p.groups || []) (members.get(g) || members.set(g, []).get(g)).push(p);
+  const cands = [];
+  for (const [g, ms] of members) {
+    const dueIds = ms.filter(m => seeC.has(m.id)).map(m => m.id);
+    if (dueIds.length < 2) continue;
+    // invite the whole group when it's small; from a big group, just the people due soon
+    const otherIds = ms.filter(m => !seeC.has(m.id) && !pinText.has(m.id) && (ms.length <= 8 || near.has(m.id))).map(m => m.id);
+    cands.push({ group: g, dueIds, otherIds });
+  }
+  for (const id of seeC.keys()) cands.push({ group: null, dueIds: [id], otherIds: [] });
+
+  const covered = new Set(), chosen = [], cap = all ? Infinity : caps.hang;
+  const value = c => {
+    const open = c.dueIds.filter(id => !covered.has(id));
+    if (!open.length || (c.group && open.length < 2)) return null;
+    const pins = open.filter(id => seeC.get(id).pinned).length;
+    const v = open.reduce((a, id) => a + seeC.get(id).score, 0) + 0.4 * c.otherIds.filter(id => !covered.has(id)).reduce((a, id) => a + (near.get(id) || 0), 0);
+    return { open, pins, v };
+  };
+  for (;;) {
+    let best = null;
+    for (const c of cands) {
+      const r = value(c);
+      if (r && (!best || (r.pins > 0) - (best.r.pins > 0) > 0 || ((r.pins > 0) === (best.r.pins > 0) && r.v > best.r.v))) best = { c, r };
+    }
+    if (!best || (chosen.length >= cap && !best.r.pins)) break;   // the cap only stretches for people you picked
+    const { c, r } = best;
+    if (c.group) {
+      const items = r.open.map(id => seeC.get(id)), others = c.otherIds.filter(id => !covered.has(id)).map(person);
+      const need = Math.ceil(items.length / 2), seen = items.filter(x => x.done);
+      chosen.push({
+        kind: 'group', group: c.group, key: 'g:' + c.group, items, others, need, seen: seen.length,
+        due: items.map(x => x.due).sort()[0], pinned: items.some(x => x.pinned), score: r.v,
+        // done once at least half of the people due were seen; planned once a plan includes at least half of them
+        done: seen.length >= need ? { date: maxDate(seen.map(x => x.done.date)) } : null,
+        planned: upcoming.find(e => items.filter(x => e.personIds.includes(x.p.id)).length >= need) || null,
+      });
+      for (const x of items) covered.add(x.p.id);
+      for (const p of others) covered.add(p.id);
+    } else {
+      const it = seeC.get(r.open[0]);
+      chosen.push({ kind: 'solo', key: 'p:' + it.p.id, ...it, planned: upcoming.find(e => e.personIds.includes(it.p.id)) || null });
+      covered.add(it.p.id);
+    }
+  }
+
+  // due to be seen but no room this week: a check-in instead
+  for (const it of seeC.values()) {
+    const id = it.p.id;
+    if (covered.has(id) || textOnly || it.p.skip?.text === ws) continue;
+    const t = textC.get(id);
+    if (t) { t.wasSee = it; t.score = Math.max(t.score, 0.8 * it.score); }
+    else textC.set(id, { p: it.p, due: it.due, pinned: false, score: 0.8 * it.score, done: contact.get(id), wasSee: it });
+  }
   const byPick = (a, b) => (b.pinned - a.pinned) || (b.score - a.score);
-  see.sort(byPick); text.sort(byPick);
-  const seeAll = picks.see?.only ? see.filter(x => x.pinned) : see;
-  const take = (arr, cap) => all ? arr : arr.slice(0, Math.max(cap, arr.filter(x => x.pinned).length));
-  const seeShown = take(seeAll, caps.hang);
-  const seeIds = new Set(seeShown.map(x => x.p.id));
-  const textPool = (picks.text?.only ? text.filter(x => x.pinned) : text).filter(x => !seeIds.has(x.p.id) || x.times > 1 || x.pinned);
-  const textShown = take(textPool, caps.text);
+  const textPool = [...textC.values()].filter(x => !covered.has(x.p.id)).sort(byPick);
+  const textShown = all ? textPool : textPool.slice(0, Math.max(caps.text, textPool.filter(x => x.pinned).length));
   const rank = x => x.done ? 2 : x.planned ? 1 : 0;
   const order = arr => arr.map((x, i) => [x, i]).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map(a => a[0]);
-  return { ws, we, picks, see: order(seeShown), text: order(textShown), hidden: (seeAll.length - seeShown.length) + (textPool.length - textShown.length) };
+  const lost = [...seeC.keys()].filter(id => !covered.has(id) && !textC.has(id)).length;
+  return { ws, we, picks, plans: order(chosen), text: order(textShown), hidden: (textPool.length - textShown.length) + lost };
+}
+// everyone a week's plan covers: id -> how
+const planIds = plan => [...plan.plans.flatMap(o => o.kind === 'solo' ? [o.p.id] : [...o.items.map(x => x.p.id), ...o.others.map(p => p.id)]), ...plan.text.map(x => x.p.id)];
+let whoCameFor = null;
+// a group's plan this week (the full list is the capped list plus more, in the same order), or just its members
+function findOcc(g) {
+  const o = weekPlan(weekStart(today()), true).plans.find(x => x.key === 'g:' + g);
+  return o || { kind: 'group', group: g, key: 'g:' + g, items: [], others: activePeople().filter(p => !p.remote && (p.groups || []).includes(g)), done: null, planned: null };
+}
+const occIds = o => [...o.items.map(x => x.p.id), ...o.others.map(p => p.id)];
+// the status pill for a plan or check-in, the same on This week, People and the person page
+function itemStatus(o, t, we) {
+  if (o.done) return status('good', 'Done');
+  if (o.planned && o.planned.date < t) return status('due', 'Did it happen?');
+  if (o.planned) return status('plan', `Planned ${o.planned.date > we ? relDay(o.planned.date) : wd(o.planned.date)}`);
+  if (o.pinned && o.due > we) return status('plan', 'This week');
+  return dueStatus(o.due);
 }
 
 /* Recurring plans: each series stores a template and the last date generated.
@@ -1141,7 +1232,7 @@ const eventWhen = e => `${wd(e.date)} ${nice(e.date)}${e.time ? ', ' + fmtTime(e
 /* nav */
 function remainingThisWeek() {
   const plan = weekPlan(weekStart(today()));
-  return plan.see.filter(x => !x.done && !x.planned).length + plan.text.filter(x => !x.done).length;
+  return plan.plans.filter(x => !x.done && !x.planned).length + plan.text.filter(x => !x.done).length;
 }
 function renderNav() {
   const left = activePeople().length ? remainingThisWeek() : 0;
@@ -1183,23 +1274,23 @@ const CHECK_SVG = '<svg viewBox="0 0 16 16"><path d="M3.5 8.5l3 3 6-7"/></svg>';
 // one short line worth knowing: an undated follow-up (dated ones and birthdays already sit under Don't forget)
 function weekIndex() {
   const ws = weekStart(today()), plan = weekPlan(ws), next = weekPlan(addDays(ws, 7)), m = new Map();
-  for (const it of plan.see) m.set(it.p.id, { kind: 'see', it });
-  for (const it of plan.text) { const cur = m.get(it.p.id); if (!cur || (cur.it.done && !it.done)) m.set(it.p.id, { kind: 'text', it }); }
-  return { plan, m, nextIds: new Set([...next.see, ...next.text].map(x => x.p.id)) };
+  for (const o of plan.plans) {
+    if (o.kind === 'solo') { m.set(o.p.id, { kind: 'see', it: o }); continue; }
+    for (const x of o.items) m.set(x.p.id, { kind: 'group', it: o });
+    for (const p of o.others) m.set(p.id, { kind: 'group', it: o, other: true });
+  }
+  for (const it of plan.text) if (!m.has(it.p.id)) m.set(it.p.id, { kind: 'text', it });
+  return { plan, m, nextIds: new Set(planIds(next)) };
 }
 function weekStatusFor(p, W, s) {
   const e = W.m.get(p.id), t = today(), we = W.plan.we;
   const dotOf = html => { const k = (html.match(/s-(\w+)/) || [])[1] || 'soon'; return k === 'plan' ? 'soon' : k; };
   if (p.archived) return { label: '', html: '<span class="muted">Archived</span>', dot: 'soon', rank: 4 };
   if (e) {
-    const { kind, it } = e, label = kind === 'see' ? 'See' : 'Check in';
-    let html;
-    if (it.done) html = status('good', 'Done');
-    else if (kind === 'see' && it.planned && it.planned.date < t) html = status('due', 'Did it happen?');
-    else if (kind === 'see' && it.planned) html = status('plan', `Planned ${it.planned.date > we ? relDay(it.planned.date) : wd(it.planned.date)}`);
-    else if (kind === 'text' && it.times > 1) html = status(it.count ? 'soon' : 'due', `${it.count} of ${it.times}`);
-    else if (it.pinned && it.due > we) html = status('plan', 'This week');
-    else html = dueStatus(it.due);
+    const { kind, it } = e, label = kind === 'group' ? `See · ${it.group}` : kind === 'see' ? 'See' : 'Check in';
+    // someone invited along but not due themselves: a quiet note unless the plan is already made or done
+    if (e.other && !it.done && !it.planned) return { label, html: `<span class="muted">With ${esc(it.group)}</span>`, dot: 'good', rank: 1, due: it.due };
+    const html = itemStatus(it, t, we);
     return { label, html, dot: it.done ? 'good' : dotOf(html), rank: it.done ? 3 : 0, due: it.due };
   }
   if (!p.remote && s.upcoming[0]) return { label: 'See', html: status('plan', `Planned ${relDay(s.upcoming[0].date)}`), dot: 'soon', rank: 1 };
@@ -1215,21 +1306,33 @@ function todoNote(p) {
   return f ? `Follow up: ${esc(f.text)}` : '';
 }
 const shortDay = d => { const n = diffDays(d, today()); return n === 0 ? 'today' : n === 1 ? 'yesterday' : wd(d); };
-function todoRow({ p, kind, done, tickClass, tickAction, tickLabel, sub, right, note }) {
+function todoRow({ p, kind, done, tickClass, tickAction, tickLabel, sub, right, note, title, name, open }) {
   return `<div class="todo ${done ? 'is-done' : ''}">
-    <button class="tick ${tickClass || ''}" aria-label="${esc(tickLabel)}: ${esc(p.name)}" title="${esc(tickLabel)}" onclick="${tickAction}">${done ? CHECK_SVG : ''}</button>
-    <button class="todo-btn" onclick="App.rowSheet('${p.id}','${kind}')">
-      <span class="todo-main"><span class="todo-name">${esc(p.name)}${tag(p)}</span><span class="todo-sub">${esc(sub)}</span>${note ? `<span class="todo-note">${note}</span>` : ''}</span>
+    <button class="tick ${tickClass || ''}" aria-label="${esc(tickLabel)}: ${esc(name ?? p.name)}" title="${esc(tickLabel)}" onclick="${tickAction}">${done ? CHECK_SVG : ''}</button>
+    <button class="todo-btn" onclick="${open ?? `App.rowSheet('${p.id}','${kind}')`}">
+      <span class="todo-main"><span class="todo-name">${title ?? esc(p.name) + tag(p)}</span><span class="todo-sub">${esc(sub)}</span>${note ? `<span class="todo-note">${note}</span>` : ''}</span>
       <span class="todo-right">${right}</span></button></div>`;
+}
+const G = g => esc(JSON.stringify(g));   // a group name inside onclick="..."
+function groupRow(o, t, we) {
+  const e = o.planned, g = G(o.group), n = o.items.length + o.others.length;
+  const base = { kind: 'group', name: o.group, title: `${esc(o.group)}<span class="tag tag-group">${people(n)}</span>`, open: `App.occSheet(${g})`, right: itemStatus(o, t, we) };
+  if (o.done) return todoRow({ ...base, done: true, tickClass: 'done', tickAction: `App.occSheet(${g})`, tickLabel: 'Done', sub: `Got together ${shortDay(o.done.date)} · saw ${o.seen} of ${o.items.length} due` });
+  if (e && e.date < t) return todoRow({ ...base, tickAction: `App.confirmEvent('${e.id}')`, tickLabel: 'It happened', sub: `${e.title} · ${eventWhen(e)}` });
+  const others = o.others.map(p => p.name);
+  const note = others.length ? esc(`Invite ${others.length <= 3 ? listNames(others) : `the other ${others.length}`} too`) : '';
+  const due = `${listNames(o.items.map(x => x.p.name))} ${o.items.length === 2 ? 'are both' : 'are'} due`;
+  if (e) return todoRow({ ...base, tickClass: 'plan', tickAction: `App.whoCame(${g})`, tickLabel: 'We got together', sub: `${e.title} · ${wd(e.date)}${e.time ? ' ' + fmtTime(e.time) : ''}`, note });
+  return todoRow({ ...base, tickAction: `App.whoCame(${g})`, tickLabel: 'We got together', sub: due, note });
 }
 function renderWeek() {
   if (!activePeople().length) return emptyState();
   const t = today(), ws = weekStart(t);
   const plan = weekPlan(ws, showAll);
-  const items = [...plan.see, ...plan.text];
+  const items = [...plan.plans, ...plan.text];
   const total = items.length;
   const done = items.filter(x => x.done).length;
-  const planned = plan.see.filter(x => !x.done && x.planned).length;
+  const planned = plan.plans.filter(x => !x.done && x.planned).length;
   const toGo = total - done - planned;
   const daysLeft = diffDays(t, plan.we) + 1;
 
@@ -1238,7 +1341,7 @@ function renderWeek() {
     ${total ? `<div class="week-progress"><div class="bar2"><span class="d" style="width:${done / total * 100}%"></span><span class="p" style="width:${planned / total * 100}%"></span></div><span>${[toGo ? `${toGo} to go` : 'All done', done ? `${done} done` : '', planned ? `${planned} planned` : ''].filter(Boolean).join(' · ')}</span></div>` : ''}`;
 
   // notices: install prompt, and past plans waiting for a yes/no
-  const onRows = new Set(plan.see.map(x => x.planned?.id).filter(Boolean));
+  const onRows = new Set(plan.plans.map(x => x.planned?.id).filter(Boolean));
   const pending = state.events.filter(e => !e.done && e.date < t && !onRows.has(e.id)).sort(byDate).reverse();
   const rows = pending.map(e => `<div class="banner-row">
       <div class="grow"><b>Did this happen?</b> <span class="muted">${esc(e.title)} · ${eventWhen(e)}${e.personIds.length ? ' · ' + esc(listNames(names(e.personIds))) : ''}</span></div>
@@ -1268,21 +1371,17 @@ function renderWeek() {
   const editLink = kind => `<button class="linkish small" onclick="App.pickSheet('${kind}')">${plan.picks[kind]?.ids?.length ? 'Edit picks' : 'Edit'}</button>`;
   if (!total) h += `<div class="quiet-box" style="margin-top:44px"><h3>All caught up.</h3><p style="margin:0">Everyone is on track this week.</p></div>`;
 
-  if (!plan.see.length && total) h += `<div class="section"><div class="eyebrow">See in person</div>${editLink('see')}</div><p class="muted small" style="margin:0">No one to see this week.</p>`;
-  if (plan.see.length) {
-    h += `<div class="section"><div class="eyebrow">See in person<span>${plan.see.filter(x => x.done).length}/${plan.see.length}</span></div>${editLink('see')}</div><div class="todos">`;
-    const open = plan.see.filter(x => !x.done && !x.planned);
-    const byGroup = {};
-    for (const x of open) for (const g of x.p.groups || []) (byGroup[g] = byGroup[g] || []).push(x.p.id);
-    groupSugs = Object.entries(byGroup).filter(([, ids]) => ids.length >= 2).sort((a, b) => b[1].length - a[1].length).slice(0, 1);
-    for (const [g, ids] of groupSugs) h += `<div class="group-hint"><span><b>${esc(g)}</b>: ${esc(listNames(names(ids)))} are all due.</span><button class="btn btn-sm" onclick="App.planGroup(0)">Plan together</button></div>`;
-    for (const it of plan.see) {
-      const { p } = it, s = stats(p), e = it.planned;
+  if (!plan.plans.length && total) h += `<div class="section"><div class="eyebrow">Get together</div>${editLink('see')}</div><p class="muted small" style="margin:0">No one to see this week.</p>`;
+  if (plan.plans.length) {
+    h += `<div class="section"><div class="eyebrow">Get together<span>${plan.plans.filter(x => x.done).length}/${plan.plans.length}</span></div>${editLink('see')}</div><div class="todos">`;
+    for (const it of plan.plans) {
+      if (it.kind === 'group') { h += groupRow(it, t, plan.we); continue; }
+      const { p } = it, s = stats(p), e = it.planned, right = itemStatus(it, t, plan.we);
       const seen = s.lastHang ? `last seen ${ago(since(s.lastHang))}` : 'not seen yet';
-      if (it.done) h += todoRow({ p, kind: 'see', done: true, tickClass: 'done', tickAction: `App.detail('${p.id}')`, tickLabel: 'Done', sub: `Saw them ${shortDay(it.done.date)}`, right: status('good', 'Done') });
-      else if (e && e.date < t) h += todoRow({ p, kind: 'see', tickAction: `App.confirmEvent('${e.id}')`, tickLabel: 'It happened', sub: `${e.title} · ${eventWhen(e)}`, right: status('due', 'Did it happen?') });
-      else if (e) h += todoRow({ p, kind: 'see', tickClass: 'plan', tickAction: `App.logMeet('${p.id}')`, tickLabel: 'Saw them', sub: `${e.title} · ${wd(e.date)}${e.time ? ' ' + fmtTime(e.time) : ''}`, right: status('plan', `Planned ${e.date > plan.we ? relDay(e.date) : wd(e.date)}`), note: todoNote(p) });
-      else h += todoRow({ p, kind: 'see', tickAction: `App.logMeet('${p.id}')`, tickLabel: 'Saw them', sub: `${levelInfo(p).label} · ${seen}`, right: it.pinned && it.due > plan.we ? status('plan', 'This week') : dueStatus(it.due), note: todoNote(p) });
+      if (it.done) h += todoRow({ p, kind: 'see', done: true, tickClass: 'done', tickAction: `App.detail('${p.id}')`, tickLabel: 'Done', sub: `Saw them ${shortDay(it.done.date)}`, right });
+      else if (e && e.date < t) h += todoRow({ p, kind: 'see', tickAction: `App.confirmEvent('${e.id}')`, tickLabel: 'It happened', sub: `${e.title} · ${eventWhen(e)}`, right });
+      else if (e) h += todoRow({ p, kind: 'see', tickClass: 'plan', tickAction: `App.logMeet('${p.id}')`, tickLabel: 'Saw them', sub: `${e.title} · ${wd(e.date)}${e.time ? ' ' + fmtTime(e.time) : ''}`, right, note: todoNote(p) });
+      else h += todoRow({ p, kind: 'see', tickAction: `App.logMeet('${p.id}')`, tickLabel: 'Saw them', sub: `${levelInfo(p).label} · ${seen}`, right, note: todoNote(p) });
     }
     h += `</div>`;
   }
@@ -1294,10 +1393,10 @@ function renderWeek() {
     for (const it of plan.text) {
       const { p } = it, s = stats(p);
       const last = s.lastAny ? `last talked ${ago(since(s.lastAny))}` : 'no contact yet';
+      // due to be seen but no room this week: say so, a message tides it over
+      const sub = it.wasSee ? `${s.lastHang ? `Last seen ${ago(since(s.lastHang))}` : 'Not seen yet'} · a quick message keeps it warm` : [levelInfo(p).label, last].filter(Boolean).join(' · ');
       if (it.done) h += todoRow({ p, kind: 'text', done: true, tickClass: 'done', tickAction: `App.detail('${p.id}')`, tickLabel: 'Done', sub: s.lastAny ? `Talked ${shortDay(s.lastAny)}` : 'Done', right: status('good', 'Done') });
-      else h += todoRow({ p, kind: 'text', tickAction: `App.quickLog('${p.id}','text')`, tickLabel: 'Checked in',
-        sub: [levelInfo(p).label, last].filter(Boolean).join(' · '),
-        right: it.times > 1 ? status(it.count ? 'soon' : 'due', `${it.count} of ${it.times}`) : it.pinned && it.due > plan.we ? status('plan', 'This week') : dueStatus(it.due), note: todoNote(p) });
+      else h += todoRow({ p, kind: 'text', tickAction: `App.quickLog('${p.id}','text')`, tickLabel: 'Checked in', sub, right: itemStatus(it, t, plan.we), note: todoNote(p) });
     }
     h += `</div>`;
   }
@@ -1493,11 +1592,19 @@ function renderScience() {
   const items = [
     [`Dunbar's circles`,
       `People keep friends in nested layers of about <b>5, 15, 50, and 150</b>, each roughly three times the size of the one inside it. How often you're in contact drops as you move outward: the innermost layer about weekly, the next about monthly, the outermost about once a year.`,
-      `Friend tiers map onto these layers, and each has its own cadence for checking in and seeing each other. Insights flags a tier that's over capacity and suggests moving people when how often you actually see them doesn't match their tier.`,
+      `Friend tiers map onto these layers, and each has its own cadence: inner circle about weekly, close friends every couple of weeks, and so on outward. Insights flags a tier that's over capacity and suggests moving people when how often you actually see them doesn't match their tier.`,
       `Dunbar (2018), The Anatomy of Friendship, Trends in Cognitive Sciences. Hill and Dunbar (2003). Sutcliffe, Dunbar et al. (2012).`],
+    [`Your social time is limited`,
+      `Time for friends is finite, and people spend it unevenly: about 40% of social time goes to the closest 5 people and about 60% to the closest 15. Trying to keep up with everyone equally spreads you too thin to stay close to anyone.`,
+      `Each week asks for a few get-togethers and a handful of check-ins (editable in Settings), and the closest tiers get priority. Anyone who doesn't fit this week moves to next week instead of piling up.`,
+      `Sutcliffe, Dunbar, Binder and Arrow (2012), British Journal of Psychology. Dunbar (2018).`],
+    [`Groups are efficient, one-on-one goes deeper`,
+      `Doing things together as a group, especially eating, laughing and playing, bonds everyone there at once, and people who eat with others more often feel closer to them. A single conversation holds about four people, so small groups work best.`,
+      `When two or more people in a group are due, Orbit suggests one get-together for the group and counts it as one plan. Your inner circle and acquaintances you want to grow still get one-on-one time when they're due on their own.`,
+      `Dunbar (2017), Breaking bread, Adaptive Human Behavior and Physiology. Dunbar, Duncan and Nettle (1995), Human Nature.`],
     [`Friendships fade without contact`,
       `In an 18-month study of young adults moving to university, emotional closeness with friends dropped when contact dropped. Family ties held up much better. Friendships need regular upkeep.`,
-      `Every person has a timer. When it's about to run out, they show up in your weekly plan before the friendship has a chance to drift.`,
+      `Every person has a timer. When it's about to run out, they show up in your weekly plan before the friendship has a chance to drift. If there's no room to see someone this week, they get a check-in instead, because even a message slows the fade.`,
       `Roberts and Dunbar (2011), Evolution and Human Behavior.`],
     [`Hours make friends`,
       `It takes roughly <b>50 hours</b> together to go from acquaintance to casual friend, about <b>90</b> to become friends, and <b>200 or more</b> to become close friends. Free time spent together counted toward closeness. Time together only at work or school counted much less.`,
@@ -1505,7 +1612,7 @@ function renderScience() {
       `Hall (2019), How many hours does it take to make a friend? Journal of Social and Personal Relationships.`],
     [`Start strong with new people`,
       `Seeing someone repeatedly makes you like each other more, and being physically nearby is one of the strongest predictors of who becomes friends. The time you spend together in the first few months after meeting matters a lot.`,
-      `Acquaintances you're very interested in get the most frequent nudges: a message about every 5 days and time together about every 10.`,
+      `Acquaintances you're very interested in get the most frequent nudges: a message about every ${LEVELS.acq[1].text} days and time together about every ${LEVELS.acq[1].hang}.`,
       `Zajonc (1968). Festinger, Schachter and Back (1950). Hall (2019).`],
     [`Plans beat good intentions`,
       `People are much more likely to follow through on something when they decide in advance when and where they'll do it. Researchers call these "implementation intentions." "We should get dinner" rarely happens. "Thursday, 7pm" usually does.`,
@@ -1525,7 +1632,7 @@ function renderScience() {
       `Curtis and Miller (1986), Journal of Personality and Social Psychology. Oswald, Clark and Kelly (2004).`],
     [`In person, then voice, then text`,
       `Young adults felt the most bonded in person, then over video, then on a voice call, and the least over text. Texting is great for staying in touch and making plans, but it can't replace time together.`,
-      `Check-ins and time together are tracked separately. Only seeing someone in person counts toward the "See in person" goal.`,
+      `Check-ins and time together are tracked separately. Only seeing someone in person counts toward getting together.`,
       `Sherman, Michikyan and Greenfield (2013), Cyberpsychology.`],
     [`Keeping long-distance friendships`,
       `Moving away is one of the most common reasons friendships fade, mostly because it removes time in person. Staying in regular contact slows the drift, and the format matters: people feel more bonded on a voice or video call than over text.`,
@@ -1576,9 +1683,10 @@ function renderSettings() {
 
   <div class="section"><div class="eyebrow">Weekly plan</div><div class="section-note">Keeps the week realistic</div></div>
   <div class="two" style="max-width:480px">
-    <div class="field" style="margin-top:0"><label>People to see per week</label><input type="number" min="1" value="${c.hang}" onchange="App.setCap('hang',this.value)"></div>
+    <div class="field" style="margin-top:0"><label>Get-togethers per week</label><input type="number" min="1" value="${c.hang}" onchange="App.setCap('hang',this.value)"></div>
     <div class="field" style="margin-top:0"><label>Check-ins per week</label><input type="number" min="1" value="${c.text}" onchange="App.setCap('text',this.value)"></div>
   </div>
+  <p class="muted small" style="margin:10px 0 0;max-width:480px">A group hangout counts as one get-together, however many people come. Anyone who doesn't fit gets a check-in instead.</p>
 
   <div class="section"><div class="eyebrow">About</div><div class="section-note">Version ${APP_VERSION}${isHosted() ? ` · <button class="linkish" onclick="App.checkUpdate()">Check for updates</button>` : ''}</div></div>
   <div class="rows"><div class="row simple link-row" ${RB} onclick="App.go('science')">
@@ -1742,7 +1850,7 @@ function eventFormHtml(e) {
   const isNew = !e.id;
   const past = e.date <= today();
   const sr = seriesOf(e);
-  const repeat = sr?.repeat || '';
+  const repeat = sr?.repeat || e.repeat || '';
   const groups = allGroups();
   return `<h2>${isNew ? 'Plan an activity' : esc(e.title)}</h2>
   ${!isNew && e.done ? `<p class="sub">Happened. Counted as time together for everyone who went.</p>` : ''}
@@ -1755,7 +1863,7 @@ function eventFormHtml(e) {
     <div class="field"><label>Date</label><input type="date" id="e-date" value="${e.date}" onchange="App.evDateChange()"></div>
     <div class="field"><label>Time</label><input type="time" id="e-time" value="${esc(e.time || '')}"></div>
   </div>
-  <details class="more" ${!isNew && (sr?.repeat || e.location || e.note) ? 'open' : ''}><summary>More details</summary>
+  <details class="more" ${(!isNew && (sr?.repeat || e.location || e.note)) || e.repeat ? 'open' : ''}><summary>More details</summary>
     <div class="field"><label>Repeats</label><select id="e-repeat">${Object.entries(REPEAT_LABEL).map(([v, l]) => `<option value="${v}" ${repeat === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
     ${sr?.repeat ? `<span class="hint">Changes apply to this and upcoming repeats.</span>` : ''}
     <div class="field"><label>Where</label><input id="e-location" value="${esc(e.location || '')}" placeholder="Optional"></div>
@@ -2025,7 +2133,9 @@ const App = {
     } else {
       list.push(item(`App.quickLog('${pid}','text')`, 'Texted'), item(`App.quickLog('${pid}','call')`, 'Called'),
         item(`App.logMeet('${pid}')`, p.remote ? 'Visited in person' : 'Saw them in person'),
-        item(`App.quickLog('${pid}','text',false,'them')`, 'They reached out'), item(`App.skip('${pid}','text')`, 'Skip this week'));
+        item(`App.quickLog('${pid}','text',false,'them')`, 'They reached out'));
+      if (!p.remote) list.push(s.upcoming[0] ? item(`App.eventForm('${s.upcoming[0].id}')`, 'View plan', `${esc(s.upcoming[0].title)} · ${eventWhen(s.upcoming[0])}`) : item(`App.eventForm(null,{personIds:['${pid}']})`, 'Plan something', 'Put it on the calendar'));
+      list.push(item(`App.skip('${pid}','text')`, 'Skip this week'));
     }
     list.push(item(`App.detail('${pid}')`, 'Open profile'));
     openModal(`<h2>${esc(p.name)}</h2><p class="sub">${esc([levelInfo(p).label, s.lastAny ? `last talked ${ago(since(s.lastAny))}` : ''].filter(Boolean).join(' · '))}</p><div class="sheet-list">${list.join('')}</div>`);
@@ -2198,7 +2308,7 @@ const App = {
   /* events */
   eventForm(id, preset = {}) {
     if (id && !getEvent(id)) { toast('That plan was removed.'); closeModal(); render(); return; }
-    const e = id ? JSON.parse(JSON.stringify(getEvent(id))) : { title: preset.title || '', date: preset.date || today(), time: '', hours: 2, personIds: preset.personIds || [], location: '', note: '', done: false };
+    const e = id ? JSON.parse(JSON.stringify(getEvent(id))) : { title: preset.title || '', date: preset.date || today(), time: '', hours: 2, personIds: preset.personIds || [], location: '', note: '', done: false, repeat: preset.repeat || '' };
     comboReset('multi', e.personIds);
     openModal(eventFormHtml(e));
   },
@@ -2206,14 +2316,15 @@ const App = {
   pickSheet(kind, off = 0) {
     const ws = addDays(weekStart(today()), 7 * off), cur = (state.weekPicks || {})[ws]?.[kind] || {};
     const verb = kind === 'text' ? 'check in with' : 'see in person';
+    const groupNote = kind === 'text' ? '' : ' People who share a group are combined into one get-together.';
     pickEditing = { kind, ws };
     comboReset('multi', cur.ids || []);
     const cap = state.settings.weekCaps[kind === 'text' ? 'text' : 'hang'];
-    openModal(`<h2>${kind === 'text' ? 'Check in' : 'See in person'}</h2>
+    openModal(`<h2>${kind === 'text' ? 'Check in' : 'Get together'}</h2>
       <div class="seg-tabs" style="margin-top:14px">${['This week', 'Next week'].map((l, i) => `<button class="${off === i ? 'on' : ''}" onclick="App.pickSheet('${kind}',${i})">${l}</button>`).join('')}</div>
       <p class="sub" style="margin-top:12px">Who do you want to ${verb} ${off ? 'next week' : 'this week'} (${rangeLabel(ws)})?</p>
       <div class="field"><label>People</label>${comboHtml(false)}</div>
-      <label class="check"><input type="checkbox" id="pk-only" ${cur.only ? 'checked' : ''}><span>Only these people<small>Leave this off and Orbit fills the rest of the list with others who are due, up to ${cap}.</small></span></label>
+      <label class="check"><input type="checkbox" id="pk-only" ${cur.only ? 'checked' : ''}><span>Only these people<small>Leave this off and Orbit fills the rest of the list with others who are due, up to ${cap}.${groupNote}</small></span></label>
       <div class="foot">
         ${cur.ids?.length || cur.only ? `<button class="btn btn-quiet btn-danger left" onclick="App.clearPicks()">Clear picks</button>` : ''}
         <button class="btn btn-quiet" onclick="App.close()">Cancel</button>
@@ -2283,7 +2394,58 @@ const App = {
     save(); render(); App.groupsSheet();
     toast(`Deleted ${esc(old)}`);
   },
-  planGroup(i) { const [g, ids] = groupSugs[i] || []; if (g) App.eventForm(null, { personIds: ids, title: g }); },
+  // a group plan on this week's list: plan it, make it regular, log who came, or skip
+  occSheet(g) {
+    const o = findOcc(g), t = today(), gq = G(g);
+    const item = (fn, title, sub) => `<button onclick="App.close();${fn}"><b>${title}</b>${sub ? `<span>${sub}</span>` : ''}</button>`;
+    const list = [], pend = o.planned && o.planned.date < t ? o.planned : null, up = o.planned && !pend ? o.planned : null;
+    if (pend) list.push(item(`App.confirmEvent('${pend.id}')`, `${esc(pend.title)} happened`, eventWhen(pend)));
+    list.push(item(`App.whoCame(${gq})`, 'We got together', 'Tick who came'));
+    list.push(up ? item(`App.eventForm('${up.id}')`, 'View plan', `${esc(up.title)} · ${eventWhen(up)}`) : item(`App.planOcc(${gq})`, 'Plan something', 'Invite the group'));
+    const regular = Object.values(state.series).some(sr => sr.repeat && sr.tpl.title === g);
+    if (!regular) list.push(item(`App.planOcc(${gq},true)`, 'Make it a regular thing', 'Repeats every 2 weeks, so there is nothing to plan next time'));
+    if (o.items.length && !o.done) list.push(item(`App.skipGroup(${gq})`, 'Skip this week'));
+    const ms = activePeople().filter(p => (p.groups || []).includes(g)), due = new Set(o.items.map(x => x.p.id));
+    openModal(`<h2>${esc(g)}</h2><p class="sub">${o.items.length ? esc(`${listNames(o.items.map(x => x.p.name))} ${o.items.length === 2 ? 'are both' : 'are'} due to be seen`) : people(ms.length)}</p>
+      <div class="sheet-list">${list.join('')}</div>
+      <div class="group-links" style="margin-top:16px">${ms.map(p => `<button type="button" class="linkish" onclick="App.close();App.detail('${p.id}')">${esc(p.name)}${due.has(p.id) ? ' (due)' : ''}</button>`).join(' · ')}</div>
+      <div class="foot"><button class="btn btn-quiet" onclick="App.close();App.groupSheet(${gq})">Edit group</button></div>`);
+  },
+  planOcc(g, regular) { App.eventForm(null, { personIds: occIds(findOcc(g)), title: g, repeat: regular ? 'biweekly' : '' }); },
+  whoCame(g) {
+    const o = findOcc(g), inv = new Set(occIds(o)), t = today();
+    const ms = activePeople().filter(p => (p.groups || []).includes(g));
+    const list = [...ms.filter(p => inv.has(p.id)), ...ms.filter(p => !inv.has(p.id))];
+    whoCameFor = g;
+    openModal(`<h2>Who came?</h2><p class="sub">${esc(g)}. Counts as time in person for everyone ticked.</p>
+      <div class="who-list">${list.map(p => `<label class="check"><input type="checkbox" data-pid="${p.id}" ${inv.has(p.id) ? 'checked' : ''}><span>${esc(p.name)}</span></label>`).join('')}</div>
+      <div class="field"><label>When</label><input type="date" id="wc-date" value="${t}" max="${t}"></div>
+      <div class="foot"><button class="btn btn-quiet" onclick="App.close()">Cancel</button><button class="btn btn-primary" onclick="App.saveWhoCame()">Save</button></div>`);
+  },
+  saveWhoCame() {
+    const g = whoCameFor, t = today();
+    const ids = $$('#modal-root input[data-pid]').filter(x => x.checked).map(x => x.dataset.pid).filter(id => person(id));
+    if (!ids.length) { toast('Tick at least one person'); return; }
+    let date = $('#wc-date').value || t; if (date > t) date = t;
+    // a plan for this group that already happened gets confirmed instead of logged twice
+    const o = findOcc(g), pl = o.planned && o.planned.date <= t && o.planned.date === date ? o.planned : null;
+    const prev = pl && JSON.parse(JSON.stringify(pl));
+    const e = pl || { id: uid(), title: g, date, time: '', hours: 2, personIds: [], location: '', note: '', done: true };
+    e.personIds = ids; e.done = true;
+    if (!pl) state.events.push(e);
+    syncEventLogs(e); save(); closeModal(); render();
+    toast(`Logged ${esc(g)} with ${people(ids.length)}`, () => {
+      if (pl) Object.assign(e, prev); else state.events = state.events.filter(x => x.id !== e.id);
+      syncEventLogs(e); if (!pl) state.logs = state.logs.filter(l => l.eventId !== e.id);
+      save(); render();
+    });
+  },
+  skipGroup(g) {
+    const o = findOcc(g), ws = weekStart(today()), prev = o.items.map(x => [x.p, x.p.skip?.hang]);
+    for (const [p] of prev) { p.skip = p.skip || {}; p.skip.hang = ws; }
+    save(); render();
+    toast(`Skipped ${esc(g)} this week`, () => { for (const [p, v] of prev) p.skip.hang = v; save(); render(); });
+  },
   pickGroup(i) {
     const g = allGroups()[i];
     const members = activePeople().filter(p => (p.groups || []).includes(g)).map(p => p.id);
